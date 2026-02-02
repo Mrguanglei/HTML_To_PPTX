@@ -6,4 +6,7 @@ test-playground
 .vscode
 dist
 ins.md
+.dockerignore
 code_context.txt
+.npmignore
+.prettierrc
