@@ -470,7 +470,13 @@ export function getTextStyle(style, scale) {
  * Updated to correctly reject Icon elements so they are rendered as images.
  */
 export function isTextContainer(node) {
-  const hasText = node.textContent.trim().length > 0;
+  const readPseudo = (pseudo) => {
+    const content = window.getComputedStyle(node, pseudo).content;
+    if (!content || content === 'none' || content === 'normal' || content === '""') return '';
+    return content.replace(/^['"]|['"]$/g, '').trim();
+  };
+  const hasText =
+    node.textContent.trim().length > 0 || readPseudo('::before') || readPseudo('::after');
   if (!hasText) return false;
 
   // Treat icon elements as non-text containers (rendered as images elsewhere).

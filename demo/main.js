@@ -15,6 +15,7 @@ const statusEl = document.querySelector('#status');
 const previewHost = document.querySelector('#previewHost');
 
 const DEFAULT_BLOCK_EXTERNAL = true;
+const DEFAULT_ALLOW_SCRIPTS = true;
 const DEFAULT_PPTX_NAME = 'export.pptx';
 
 let currentIframe = null;
@@ -50,7 +51,7 @@ function normalizeHtml(htmlText) {
   const firstDoc = multiDoc ? htmlText.split(/<!doctype\\s+html/gi)[1] : htmlText;
   const parser = new DOMParser();
   const doc = parser.parseFromString(firstDoc, 'text/html');
-  stripScripts(doc);
+  if (!DEFAULT_ALLOW_SCRIPTS) stripScripts(doc);
   if (DEFAULT_BLOCK_EXTERNAL) stripExternalStyles(doc);
   if (!doc.head.querySelector('meta[charset]')) {
     const meta = doc.createElement('meta');
@@ -94,9 +95,9 @@ async function ensureDomToPptx(win) {
   if (win.domToPptx && win.domToPptx.exportToPptx) return;
 
   const sources = [
+    { src: LOCAL_DIST, type: 'text/javascript' },
     { src: LOCAL_MODULE, type: 'module' },
     { src: LOCAL_VENDOR, type: 'text/javascript' },
-    { src: LOCAL_DIST, type: 'text/javascript' },
     { src: CDN, type: 'text/javascript' },
   ];
   let lastError = null;
@@ -137,6 +138,14 @@ async function waitForAssets(doc) {
           })
     )
   );
+}
+
+async function waitForCharts(doc) {
+  const canvases = Array.from(doc.querySelectorAll('canvas'));
+  if (!canvases.length) return;
+  const win = doc.defaultView || window;
+  await new Promise((resolve) => win.requestAnimationFrame(resolve));
+  await new Promise((resolve) => win.requestAnimationFrame(resolve));
 }
 
 function getTargetNodes(doc) {
@@ -208,6 +217,7 @@ convertBtn.addEventListener('click', async () => {
     await ensureDomToPptx(win);
     setStatus('Waiting for assets...');
     await waitForAssets(doc);
+    await waitForCharts(doc);
     setStatus('Generating PPTX...');
 
     const blob = await win.domToPptx.exportToPptx(targets, {

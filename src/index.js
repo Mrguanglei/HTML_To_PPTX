@@ -1013,6 +1013,39 @@ function prepareRenderItem(
   const borderBottomRightRadius = parseFloat(style.borderBottomRightRadius) || 0;
   const borderTopLeftRadius = parseFloat(style.borderTopLeftRadius) || 0;
   const borderTopRightRadius = parseFloat(style.borderTopRightRadius) || 0;
+  const bgColorObj = parseColor(style.backgroundColor);
+  const readPseudo = (el, pseudo) => {
+    const content = window.getComputedStyle(el, pseudo).content;
+    if (!content || content === 'none' || content === 'normal' || content === '""') return '';
+    return content.replace(/^['"]|['"]$/g, '').trim();
+  };
+  const pseudoBefore = readPseudo(node, '::before');
+  const pseudoAfter = readPseudo(node, '::after');
+  const hasDescText =
+    (node.textContent && node.textContent.trim().length > 0) ||
+    pseudoBefore ||
+    pseudoAfter;
+  const hasTextLikeDesc = (() => {
+    if (hasDescText) return true;
+    const walker = document.createTreeWalker(
+      node,
+      NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT
+    );
+    while (walker.nextNode()) {
+      const current = walker.currentNode;
+      if (current.nodeType === 3) {
+        if ((current.nodeValue || '').trim()) return true;
+        continue;
+      }
+      if (current.nodeType === 1) {
+        const before = readPseudo(current, '::before');
+        if (before) return true;
+        const after = readPseudo(current, '::after');
+        if (after) return true;
+      }
+    }
+    return false;
+  })();
 
   const hasPartialBorderRadius =
     (borderBottomLeftRadius > 0 && borderBottomLeftRadius !== borderRadiusValue) ||
@@ -1025,13 +1058,37 @@ function prepareRenderItem(
         borderTopLeftRadius ||
         borderTopRightRadius));
 
+  // --- Optional: Rasterize small pill badges (icon + text) to preserve layout and pseudo-elements ---
+  if (globalOptions?.badgeMode === 'image' && bgColorObj.hex) {
+    const display = style.display || '';
+    const minDim = Math.min(widthPx, heightPx);
+    const isPill = borderRadiusValue >= minDim / 2 - 1;
+    const isSmall = heightPx <= 48;
+    const hasFlex = display.includes('flex');
+    const hasPseudoText = !!(readPseudo(node, '::before') || readPseudo(node, '::after'));
+    if ((hasDescText || hasPseudoText) && hasFlex && isSmall && isPill) {
+      const item = {
+        type: 'image',
+        zIndex,
+        domOrder,
+        options: { x, y, w, h, rotate: rotation, data: null },
+      };
+      const job = async () => {
+        const pngData = await elementToCanvasImage(node, widthPx, heightPx);
+        if (pngData) item.options.data = pngData;
+        else item.skip = true;
+      };
+      return { items: [item], job, stopRecursion: true };
+    }
+  }
+
   // --- PRIORITY SVG: Solid Fill with Partial Border Radius (Vector Cone/Tab) ---
   // Fix for "missing cone": Prioritize SVG vector generation over Raster Canvas for simple shapes with partial radii.
   // This avoids html2canvas failures on empty divs.
-  const tempBg = parseColor(style.backgroundColor);
+  const tempBg = bgColorObj;
   const isTxt = isTextContainer(node);
 
-  if (hasPartialBorderRadius && tempBg.hex && !isTxt) {
+  if (hasPartialBorderRadius && tempBg.hex && !isTxt && !hasTextLikeDesc) {
     const shapeSvg = generateCustomShapeSVG(
       widthPx,
       heightPx,
@@ -1057,7 +1114,7 @@ function prepareRenderItem(
   }
 
   // --- ASYNC JOB: Clipped Divs via Canvas ---
-  if (hasPartialBorderRadius && isClippedByParent(node)) {
+  if (hasPartialBorderRadius && isClippedByParent(node) && !hasTextLikeDesc) {
     const marginLeft = parseFloat(style.marginLeft) || 0;
     const marginTop = parseFloat(style.marginTop) || 0;
     x += marginLeft * PX_TO_INCH * config.scale;
@@ -1080,7 +1137,6 @@ function prepareRenderItem(
   }
 
   // --- SYNC: Standard CSS Extraction ---
-  const bgColorObj = parseColor(style.backgroundColor);
   const bgClip = style.webkitBackgroundClip || style.backgroundClip;
   const isBgClipText = bgClip === 'text';
   const hasGradient =
@@ -1112,6 +1168,14 @@ function prepareRenderItem(
   if (isText) {
     const textParts = [];
     let trimNextLeading = false;
+
+    if (pseudoBefore) {
+      const pseudoStyle = window.getComputedStyle(node, '::before');
+      textParts.push({
+        text: pseudoBefore,
+        options: getTextStyle(pseudoStyle, config.scale),
+      });
+    }
 
     node.childNodes.forEach((child, index) => {
       // Handle <br> tags
@@ -1161,6 +1225,14 @@ function prepareRenderItem(
       }
     });
 
+    if (pseudoAfter) {
+      const pseudoStyle = window.getComputedStyle(node, '::after');
+      textParts.push({
+        text: pseudoAfter,
+        options: getTextStyle(pseudoStyle, config.scale),
+      });
+    }
+
     if (textParts.length > 0) {
       let align = style.textAlign || 'left';
       if (align === 'start') align = 'left';
@@ -1176,7 +1248,7 @@ function prepareRenderItem(
       let padding = getPadding(style, config.scale);
       if (align === 'center' && valign === 'middle') padding = [0, 0, 0, 0];
 
-      textPayload = { text: textParts, align, valign, inset: padding };
+      textPayload = { text: textParts, align, valign, padding };
     }
   }
 
@@ -1222,21 +1294,24 @@ function prepareRenderItem(
     if (textPayload) {
       textPayload.text[0].options.fontSize =
         Math.floor(textPayload.text[0]?.options?.fontSize) || 12;
+      const pad = textPayload.padding || [0, 0, 0, 0];
+      const textX = x + pad[3];
+      const textY = y + pad[0];
+      const textW = Math.max(w - pad[1] - pad[3], 0);
+      const textH = Math.max(h - pad[0] - pad[2], 0);
       items.push({
         type: 'text',
         zIndex: zIndex + 1,
         domOrder,
         textParts: textPayload.text,
         options: {
-          x,
-          y,
-          w,
-          h,
+          x: textX,
+          y: textY,
+          w: textW,
+          h: textH,
           align: textPayload.align,
           valign: textPayload.valign,
-          inset: textPayload.inset,
           rotate: rotation,
-          margin: 0,
           wrap: true,
           autoFit: false,
         },
@@ -1338,23 +1413,39 @@ function prepareRenderItem(
       if (textPayload) {
         textPayload.text[0].options.fontSize =
           Math.floor(textPayload.text[0]?.options?.fontSize) || 12;
-        const textOptions = {
-          shape: shapeType,
-          ...shapeOpts,
-          rotate: rotation,
-          align: textPayload.align,
-          valign: textPayload.valign,
-          inset: textPayload.inset,
-          margin: 0,
-          wrap: true,
-          autoFit: false,
-        };
+        const pad = textPayload.padding || [0, 0, 0, 0];
+        const textX = x + pad[3];
+        const textY = y + pad[0];
+        const textW = Math.max(w - pad[1] - pad[3], 0);
+        const textH = Math.max(h - pad[0] - pad[2], 0);
+
+        const needsShape = useSolidFill || hasUniformBorder || hasShadow;
+        if (needsShape) {
+          items.push({
+            type: 'shape',
+            zIndex,
+            domOrder,
+            shapeType,
+            options: shapeOpts,
+          });
+        }
+
         items.push({
           type: 'text',
-          zIndex,
+          zIndex: zIndex + 1,
           domOrder,
           textParts: textPayload.text,
-          options: textOptions,
+          options: {
+            x: textX,
+            y: textY,
+            w: textW,
+            h: textH,
+            rotate: rotation,
+            align: textPayload.align,
+            valign: textPayload.valign,
+            wrap: true,
+            autoFit: false,
+          },
         });
       } else if (!hasPartialBorderRadius) {
         items.push({
